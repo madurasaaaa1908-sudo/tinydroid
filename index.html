@@ -72,7 +72,7 @@ summary{cursor:pointer;font-weight:600;min-height:44px;display:flex;align-items:
     </div>
     <h2>What does not work here</h2>
     <ul>
-      <li>Apps have no network. A web page cannot give them one.</li>
+      <li>Apps have no network unless this page is given a relay (<code>?relay=ws://host:port&amp;relay_token=…</code>, see <code>tools/relay.mjs</code>); a web page alone cannot give them one.</li>
       <li>There are no web pages inside of apps, no camera and no microphone.</li>
       <li>Native code of apps (ARM64) and Java code are interpreted, so large apps and games are much slower than in the program for Windows and Linux.</li>
       <li>Only single .apk files can be opened, not .xapk, .apks or .apkm.</li>
@@ -162,7 +162,7 @@ w.onerror = e => say('This browser cannot run it', e.message || '');
 fetch('packs.json').then(r => r.ok ? r.json() : Promise.reject('packs.json is missing. tools/web.sh makes it.')).then(p => {
   names = p.apps;
   const u = f => new URL(f, location.href).href;
-  send({ t: 'init', canvas: off, dpi: 320, wasm: u('tinydroid.wasm'), packs: p.packs.map(x => ({ url: u(x.file), size: x.size })), apps: p.apps, forget: /forget/.test(location.search), level: +(/level=(\d)/.exec(location.search) || [0, 4])[1], trace: +(/trace=(\d+)/.exec(location.search) || [0, 0])[1] }, [off]);
+  send({ t: 'init', canvas: off, dpi: 320, wasm: u('tinydroid.wasm'), packs: p.packs.map(x => ({ url: u(x.file), size: x.size })), apps: p.apps, forget: /forget/.test(location.search), level: +(/level=(\d)/.exec(location.search) || [0, 4])[1], trace: +(/trace=(\d+)/.exec(location.search) || [0, 0])[1], relay: new URLSearchParams(location.search).get('relay') || '', relayToken: new URLSearchParams(location.search).get('relay_token') || '' }, [off]);
 }).catch(e => say('The files of the system could not be loaded', String(e)));
 
 // ---- fingers, keys, files ----

@@ -2,12 +2,18 @@
  "packs": [
   {
    "file": "system.pack",
-   "size": 23387480
+   "size": 23388340
   },
   {
    "file": "extra.pack",
    "size": 19424821
+  },
+  {
+   "file": "app-lightning.pack",
+   "size": 2710813
   }
  ],
- "apps": {}
+ "apps": {
+  "/system/app/lightning.apk": 2
+ }
 }

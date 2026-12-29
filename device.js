@@ -8,7 +8,8 @@ let heard = false, cfg, module, ex = null, mem, ctx, W, H, timer = 0, running = 
 const chan = new MessageChannel();
 chan.port1.onmessage = () => loop();
 const post = (m, t) => postMessage(m, t || []);
-const bytes = (p, n) => new Uint8Array(mem.buffer, p, n);
+// pointers arrive as signed i32; a big app can push memory past 2 GiB
+const bytes = (p, n) => new Uint8Array(mem.buffer, p >>> 0, n);
 const str = (p, n) => dec.decode(bytes(p, n).slice());
 const put = s => { const b = enc.encode(s), p = ex.alloc(b.length || 1); bytes(p, b.length).set(b); return [p, b.length]; };
 
@@ -90,6 +91,74 @@ function read(id, off, p, n) {
 }
 let turned = null;
 const shape = (w, h) => { turned = null; if (ctx.canvas.width === w) return; ctx.canvas.width = w; ctx.canvas.height = h; post({ turned: [w, h] }); };
+
+// ---- network through a relay (tools/relay.mjs) ----
+// A page has no sockets. Each connection of an app is one WebSocket to the
+// relay, which makes the TCP connection; the first message says where to,
+// the rest is the byte stream. No relay in the configuration (cfg.relay)
+// means no network, exactly as before. cfg.relayToken is the relay's token.
+const socks = new Map();
+const wake = () => chan.port2.postMessage(0);
+function netConnect(h, host, port) {
+  if (!cfg.relay) return -101; // ENETUNREACH: offline
+  const s = { ws: null, buf: [], len: 0, out: [], open: false, eof: false, err: 0 };
+  socks.set(h, s);
+  let ws;
+  try {
+    const u = new URL(cfg.relay);
+    if (cfg.relayToken) u.searchParams.set('token', cfg.relayToken);
+    ws = new WebSocket(u);
+  } catch { s.err = 101; return 0; }
+  s.ws = ws;
+  ws.binaryType = 'arraybuffer';
+  ws.onopen = () => ws.send(JSON.stringify({ host, port }));
+  ws.onmessage = e => {
+    if (typeof e.data === 'string') {
+      let ok = false;
+      try { ok = JSON.parse(e.data).ok === true; } catch {}
+      if (ok) { s.open = true; for (const b of s.out) ws.send(b); s.out = []; }
+      else if (!s.open) s.err = 111;
+    } else {
+      const b = new Uint8Array(e.data);
+      s.buf.push(b); s.len += b.length;
+    }
+    wake();
+  };
+  ws.onerror = () => { if (!s.open && !s.err) s.err = 111; wake(); };
+  ws.onclose = () => { s.eof = true; if (!s.open && !s.err) s.err = 111; wake(); };
+  return 0;
+}
+
+// ---- WebView engine at the relay ----
+// The native build shows WebViews with the computer's Chrome. Here the
+// relay is that computer: commands go over one WebSocket (mode=web),
+// DevTools messages come back and queue for the device.
+let webWs = null, webOut = [], webSaid = [];
+function webTell(cmd) {
+  if (!cfg.relay) return 0;
+  // answered here: the engine is at the relay, never a window of its own
+  if (cmd === 'own') return 0;
+  if (cmd === 'there') return 1;
+  if (!webWs) {
+    try {
+      const u = new URL(cfg.relay);
+      if (cfg.relayToken) u.searchParams.set('token', cfg.relayToken);
+      u.searchParams.set('mode', 'web');
+      webWs = new WebSocket(u);
+    } catch { return 0; }
+    webWs.onopen = () => { for (const c of webOut) webWs.send(c); webOut = []; };
+    webWs.onmessage = e => {
+      try {
+        const o = JSON.parse(e.data);
+        if (o.msg !== undefined) { webSaid.push([o.page, enc.encode(o.msg)]); wake(); }
+      } catch {}
+    };
+    webWs.onclose = () => { webWs = null; };
+  }
+  if (webWs.readyState === 1) webWs.send(cmd); else webOut.push(cmd);
+  return 1;
+}
+
 const env = {
   js_now: () => performance.now(),
   js_wall: () => Date.now(),
@@ -103,8 +172,8 @@ const env = {
     if (e.startsWith('turned ')) { turned = e.slice(7).split(' ').map(Number); return; }
     post({ event: e, at: performance.now() });
   },
-  js_audio: (p, n) => { const d = new Int16Array(mem.buffer, p, n).slice(); post({ pcm: d }, [d.buffer]); },
-  js_show: (p, x, y, w, h, last) => { if (turned) shape(...turned); ctx.putImageData(new ImageData(new Uint8ClampedArray(mem.buffer, p, w * h * 4), w, h), x, y); frames += last; },
+  js_audio: (p, n) => { const d = new Int16Array(mem.buffer, p >>> 0, n).slice(); post({ pcm: d }, [d.buffer]); },
+  js_show: (p, x, y, w, h, last) => { if (turned) shape(...turned); ctx.putImageData(new ImageData(new Uint8ClampedArray(mem.buffer, p >>> 0, w * h * 4), w, h), x, y); frames += last; },
   js_read: read,
   js_size: id => src[id] ? src[id].size : 0,
   js_store_new: () => { src[ids] = { size: 0, ext: [] }; return ids++; },
@@ -118,7 +187,49 @@ const env = {
   js_store_free: id => { if (src[id]) limbo.push(...src[id].ext); delete src[id]; },
   js_meta: p => { if (meta && p) bytes(p, meta.length).set(meta); return meta ? meta.length : 0; },
   js_commit: (p, n) => commit(bytes(p, n).slice()),
-  js_keep: (p, n) => { const k = new Set(new Uint32Array(mem.buffer, p, n)); for (const i in src) if (+i >= STORE && !k.has(+i)) env.js_store_free(+i); },
+  js_keep: (p, n) => { const k = new Set(new Uint32Array(mem.buffer, p >>> 0, n)); for (const i in src) if (+i >= STORE && !k.has(+i)) env.js_store_free(+i); },
+  js_net_connect: (h, p, n, port) => netConnect(h, str(p, n), port),
+  js_net_send: (h, p, n) => {
+    const s = socks.get(h);
+    if (!s || s.err) return -32;
+    if (s.out.length > 256) return -11;
+    const b = bytes(p, n).slice();
+    if (s.open) s.ws.send(b); else s.out.push(b);
+    return n;
+  },
+  js_net_recv: (h, p, n, peek) => {
+    const s = socks.get(h);
+    if (!s) return -107;
+    if (!s.len) return s.eof ? (s.err && !s.open ? -s.err : 0) : -11;
+    let done = 0;
+    const keep = [];
+    for (const b of s.buf) {
+      if (done >= n) { keep.push(b); continue; }
+      const k = Math.min(b.length, n - done);
+      bytes(p + done, k).set(b.subarray(0, k));
+      done += k;
+      if (k < b.length) keep.push(b.subarray(k));
+    }
+    if (!peek) { s.buf = keep; s.len -= done; }
+    return done;
+  },
+  js_net_poll: h => {
+    const s = socks.get(h);
+    if (!s) return 0x20;
+    return (s.len || s.eof ? 1 : 0) | (s.open ? 4 : 0) | (s.err ? 8 : 0) | (s.eof ? 16 : 0);
+  },
+  js_net_avail: h => socks.get(h)?.len || 0,
+  js_net_error: h => socks.get(h)?.err || 0,
+  js_net_shut: (h, how) => { const s = socks.get(h); if (s && how !== 0) { try { s.ws?.close(); } catch {} } },
+  js_net_close: h => { const s = socks.get(h); socks.delete(h); try { s?.ws?.close(); } catch {} },
+  js_web: (p, n) => webTell(str(p, n)),
+  js_web_said_page: () => webSaid.length ? webSaid[0][0] : -1,
+  js_web_said: (p, cap) => {
+    if (!webSaid.length || webSaid[0][1].length > cap) return 0;
+    const b = webSaid.shift()[1];
+    bytes(p, b.length).set(b);
+    return b.length;
+  },
 };
 
 // ---- running ----

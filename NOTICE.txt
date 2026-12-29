@@ -908,7 +908,9 @@ works of their own next to the program, each under its own licence, often [GPL-3
 puts the browser version together (tools/web.sh) writes here which ones they are, in which version,
 and where the source code of exactly that version is. In this copy:
 
-  None.
+  Lightning Browser 5.1.0, in app-lightning.pack
+      Licence: see https://f-droid.org/packages/acr.browser.lightning
+      Source code: see https://f-droid.org/packages/acr.browser.lightning
 
 
 ====================================================================================================
