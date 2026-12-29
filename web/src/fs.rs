@@ -92,7 +92,25 @@ impl WebFs {
         for d in ["/data", "/data/data", "/data/app", "/data/local", "/data/local/tmp", "/data/misc", "/data/user", "/data/user/0", "/data/user_de", "/data/user_de/0", "/data/system", "/data/cache", "/storage", "/storage/emulated", "/storage/emulated/0", "/mnt"] { let _ = f.mem.mkdir(d); }
         Ok(f)
     }
-    pub fn bind(&mut self, p: &str, src: u32) { self.bound.insert(p.into(), (src, unsafe { js_size(src) } as u64)); }
+    pub fn bind(&mut self, p: &str, src: u32) {
+        // a bound file's folders exist, so an app that looks for its
+        // profile folder (seeded from the page) finds it
+        let mut d = p;
+        let mut parents = vec![];
+        while let Some(i) = d.rfind('/') { d = &d[..i]; if d.is_empty() { break; } parents.push(d.to_string()); }
+        for d in parents.iter().rev() { let _ = self.mem.mkdir(d); }
+        let size = unsafe { js_size(src) } as u64;
+        // A small bound file is a seed (a profile, preferences): copy it into
+        // the writable file system, so the app can change and rename it.
+        // A large one is an APK: it stays bound and is read where it lies.
+        if size < 16 << 20 && self.mem.stat(p, true).is_err() {
+            let mut b = vec![0u8; size as usize];
+            if read(src, 0, &mut b) == b.len() {
+                if let Ok(h) = self.mem.open(p, 0o102, 0o644) { let _ = self.mem.write(h, 0, &b); self.mem.close(h); return; }
+            }
+        }
+        self.bound.insert(p.into(), (src, size));
+    }
     pub fn map_system(&mut self, p: &str) -> Option<&'static [u8]> { let h = self.open(p, 0, 0).ok()?; let n = self.fstat(h).ok()?.size as usize; let r = self.map(h, 0, n, false, true).ok()?; self.close(h); Some(unsafe { std::slice::from_raw_parts(r, n) }) }
     fn resolve(&self, p: &str) -> String {
         let mut p = norm(p);

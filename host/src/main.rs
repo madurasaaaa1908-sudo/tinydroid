@@ -185,7 +185,9 @@ const HELP: &str = "  --serve PORT     show the screen at http://localhost:PORT
   --app FILE       install an APK for this run (repeatable); APKs in storage/data/app stay.
                    An archive (.xapk .apks .apkm .zip) is installed for good, a folder with base.apk and its parts is used where it is
   --net            let apps use the network of this computer
-  --proxy URL      reach it through an HTTP proxy
+  --proxy URL      reach it through an HTTP proxy, http://[user:pass@]host:port
+                   (several, separated by commas, are asked in turn: a chain)
+                   (or set TINYDROID_PROXY, so the password is not in the command line)
   --share DIR      a folder of this computer that apps see as /sdcard/Computer
   --sim CC         a SIM card from this country, e.g. id or my, to try apps with (default: no card)
   --adb [PORT]     let adb of this computer connect to port 5555 or another one; --no-adb: do not
@@ -286,6 +288,15 @@ fn main() {
             s => { o.apk = s.into(); i -= 1; }
         }
     }
+    // a proxy may also come from the environment, so its password need not stand in the
+    // command line; either way it is checked here, and a proxy that cannot be read ends
+    // the start instead of letting the apps reach the network directly (net::parse_proxy)
+    if o.proxy.is_none() { o.proxy = std::env::var("TINYDROID_PROXY").ok().filter(|p| !p.is_empty()); }
+    if let Some(p) = &o.proxy {
+        if net::parse_proxy_chain(p).is_none() { eprintln!("--proxy: not an HTTP proxy address (http://[user:pass@]host:port[,http://...])"); std::process::exit(2); }
+        // programs of the device that start this one again find it here, not in their arguments
+        std::env::set_var("TINYDROID_PROXY", p);
+    }
     // the system image lies next to the program, or at the top of the source tree
     let exe = std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.to_path_buf())).unwrap_or_default();
     let home = [exe.clone(), exe.join("../.."), ".".into()].into_iter().find(|d| d.join("image/system").exists()).unwrap_or(exe);
@@ -373,7 +384,7 @@ fn run(mut o: Opt, raw: Vec<String>) -> Result<(), String> {
         let mut v: Vec<String> = [("--sys", &o.sys), ("--data", &o.data), ("--share", &o.share), ("--locale", o.speaks.as_ref().unwrap_or(&String::new()))].into_iter().filter(|x| !x.1.is_empty()).flat_map(|x| [x.0.to_string(), x.1.clone()]).collect();
         // (only a program for tests knows this option; one of a package ends when it reads it, and finds the file by itself)
         if cfg!(feature = "trace") { v.extend(["--dex".into(), o.dex.clone()]); }
-        if let Some(p) = &o.proxy { v.extend(["--proxy".into(), p.clone()]); }
+        // the proxy is in TINYDROID_PROXY (see main), so its password is in no argument list
         if o.cfg.net { v.push("--net".into()); }
         v
     });
@@ -401,7 +412,11 @@ fn run(mut o: Opt, raw: Vec<String>) -> Result<(), String> {
         if o.age == 0. { let _ = std::fs::write(&set, l.iter().map(|l| format!("{l}\0")).collect::<String>()); }
         for (k, v) in l.iter().filter_map(|l| l.split_once('=')) { o.cfg.props.push((k.into(), v.into())); }
     }
-    web::home(&o.data, o.cfg.locale.split(',').next().unwrap_or(""), if o.cfg.net { o.proxy.as_deref() } else { Some("") });
+    // web pages go through the same proxy, but the browser engine cannot answer one that
+    // asks for a name and a password, and must never see them in its arguments either:
+    // without them it is refused by such a proxy, and no page goes around it
+    let web_proxy = if !o.cfg.net { Some(String::new()) } else { o.proxy.as_deref().map(|p| net::proxy_without_credentials(p).unwrap_or_default()) };
+    web::home(&o.data, o.cfg.locale.split(',').next().unwrap_or(""), web_proxy.as_deref());
     let t0 = std::time::Instant::now() - std::time::Duration::from_secs_f64(o.age);
     let sound = std::rc::Rc::new(std::cell::RefCell::new(Sound::default()));
     let page = match o.serve { Some(p) => Some(match o.fds.as_deref().and_then(serve::Serve::resume) { Some(w) => w, None => { println!("http://localhost:{p}/"); serve::Serve::new(p)? } }), None => None };

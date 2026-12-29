@@ -1,0 +1,9 @@
+# Sesi login + artefak lokal — jangan pernah commit
+profile/
+packs/
+lightning.apk
+chrome-headless-shell-linux64/
+*.png
+*.rgba
+*.json
+frame.rgba

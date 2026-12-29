@@ -54,7 +54,7 @@ Apps have no network unless you say `--net`.
 
 ## Browser
 
-The same runtime also exists as WebAssembly. It interprets all code, so it is much slower, and it has no network. [building.md](building.md#webassembly) says how to put the page together.
+The same runtime also exists as WebAssembly. It interprets all code, so it is much slower. A web page has no sockets, so apps have no network unless the page is given a relay: `tools/relay.mjs` is a small WebSocket-to-TCP relay (token required, ports 80/443 only, private destinations refused), and opening the page with `?relay=ws://host:port&relay_token=...` sends each connection of an app through it, with names resolved where the connection leaves. TLS stays between the app and the server. Datagrams (UDP) do not go through a relay. The relay itself can leave through HTTP CONNECT proxies: `RELAY_UPSTREAM=http://host:port`, or several chained with commas (`http://tunnel:3130,http://user:pass@100.64.0.2:8080` reaches a phone proxy at its tailnet address through a tunnel proxy, so connections leave from the phone's network; each hop receives only its own credentials, from the environment, never logged). `RELAY_UPSTREAM=direct` forces direct connections. [building.md](building.md#webassembly) says how to put the page together.
 
 ## Installing apps
 
@@ -115,7 +115,7 @@ The port is open to this computer only, and it does not ask for a key. The shell
 | `--no-pack` | do not pack memory |
 | `--no-jit` | interpret native code instead of translating it |
 | `--safe-writes` | write caches to the disk as well, and wait for the disk when an app asks for it |
-| `--proxy URL` | reach the network through an HTTP proxy |
+| `--proxy URL` | reach the network through an HTTP proxy, `http://[user:pass@]host:port` (several, separated by commas, are asked in turn) |
 | `--sim CC` | a SIM card from this country, such as `id`, to try an app with it; otherwise there is none |
 | `--data FOLDER`, `--sys FOLDER` | another place for apps and data, or for the system image |
 | `--script "..."` | without a window: wait, take pictures, measure, and use an app under development; `--help` lists the commands |
@@ -123,6 +123,26 @@ The port is open to this computer only, and it does not ask for a key. The shell
 | `--check [FILE]` | only on Windows: try all parts, see [below](#when-something-goes-wrong) |
 
 `tinydroid --help` lists them all. A development build has a few more, for tests.
+
+### Through a proxy
+
+`--proxy http://host:port` sends the apps' connections through an HTTP proxy, and
+`--proxy http://user:pass@host:port` also answers a proxy that asks for a name and a
+password (`Proxy-Authorization: Basic`). A name or password with special characters is
+percent-encoded, as in a URL: `http://user%40example:p%3Ass@host:port`. The same address
+may stand in the environment variable `TINYDROID_PROXY` instead, so the password is not
+in the command line where other programs on the computer could read it. Names are asked
+of the proxy, not of a name server here. Only TCP goes through a proxy; datagrams (UDP)
+to the outside are refused while one is set, and another scheme (`socks5://`, `https://`)
+or a proxy address that cannot be read stops the start rather than letting the apps reach
+the network directly. Several proxies separated by commas form a chain: each is asked in turn to reach
+the next, and the last one to reach the destination, each with its own name and password
+if it has one — for example `--proxy http://tunnel:3130,http://user:pass@100.64.0.2:8080`,
+where the first proxy can only reach a private network and the second one, on that
+network, is where the apps' connections leave for the internet. Web pages inside apps
+are shown by the browser of this computer, which cannot answer a proxy that asks and
+cannot follow a chain: it gets a single proxy without the name and password, and with
+a chain its pages get no network, so they fail there instead of going around the proxy.
 
 ## Language
 
@@ -248,7 +268,7 @@ To measure yourself, build Tinydroid and run `python3 tests/memori.py`, or `tool
 - Chinese, Japanese, Arabic, Hindi and other scripts are drawn with the fonts of the computer. Where it has none for a script, boxes stand in for the letters.
 - No debugger.
 - What an app prints becomes a PDF file in the folder with the downloads.
-- In the browser: no network, no web pages in apps, and everything is interpreted.
+- In the browser: no network without a relay (above), no web pages in apps, and everything is interpreted.
 
 [roadmap.md](roadmap.md) says which of these are being worked on, and where help is welcome.
 

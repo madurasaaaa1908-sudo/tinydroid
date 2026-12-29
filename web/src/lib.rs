@@ -28,10 +28,39 @@ extern "C" {
     fn js_commit(p: *const u8, n: usize);
     /// These store files are in use, all others can go.
     fn js_keep(p: *const u32, n: usize);
+    /// Network through a relay (tools/relay.mjs): a web page has no sockets,
+    /// so JavaScript carries each connection over a WebSocket to the relay,
+    /// which makes the TCP connection. Without a relay configured there,
+    /// js_net_connect fails and the device is offline, as before.
+    /// Start connecting socket `h` to `host:port`: 0, or a negative errno.
+    fn js_net_connect(h: i32, p: *const u8, n: usize, port: i32) -> i32;
+    /// Bytes taken, or a negative errno (EAGAIN when its buffer is full).
+    fn js_net_send(h: i32, p: *const u8, n: usize) -> i32;
+    /// Bytes read, 0 at the end, or a negative errno (EAGAIN: nothing yet).
+    fn js_net_recv(h: i32, p: *mut u8, n: usize, peek: i32) -> i32;
+    /// poll bits: 1 readable, 4 writable (connected), 8 error, 16 hung up.
+    fn js_net_poll(h: i32) -> i32;
+    fn js_net_avail(h: i32) -> i32;
+    fn js_net_error(h: i32) -> i32;
+    fn js_net_shut(h: i32, how: i32);
+    fn js_net_close(h: i32);
+    /// WebView engine at the relay (tools/relay.mjs, mode=web): a command
+    /// for it, as the native host takes them. 1 if a relay is configured.
+    fn js_web(p: *const u8, n: usize) -> i32;
+    /// Page number of the next engine message, or -1 if none is waiting.
+    fn js_web_said_page() -> i32;
+    /// Copy that message into the buffer; its length, or 0 if it does not fit.
+    fn js_web_said(p: *mut u8, cap: usize) -> i32;
 }
 fn log(p: i32, s: &str) { unsafe { js_log(p, s.as_ptr(), s.len()) } }
 
-struct H;
+/// One socket of an app. Names are not resolved here: as with a proxy in
+/// the native build (host/src/net.rs), each name gets an address of its own
+/// from 198.18.0.0/15 and the relay is asked for the name, so DNS happens
+/// where the connection leaves, not in the page.
+#[derive(Default)]
+struct H { names: Vec<String>, socks: std::collections::HashMap<i32, Sock>, next: i32, count: [u64; 4] }
+struct Sock { udp: bool, to: Option<(Vec<u8>, u16)>, started: bool }
 /// Linear memory minus what was never touched: parts of mapped files that
 /// nobody has read, the card table of address space without a heap, and
 /// stacks and buffers as far as nobody has written to them.
@@ -47,6 +76,75 @@ impl Host for H {
     fn log(&mut self, p: i32, tag: &str, m: &str) { if p >= unsafe { LEVEL } { log(p, &format!("{tag}: {m}")); } }
     fn random(&mut self, b: &mut [u8]) { unsafe { js_random(b.as_mut_ptr(), b.len()) } }
     fn rss_kb(&self) -> (u64, u64) { let u = used() >> 10; (u, u) }
+    // network: through the relay JavaScript knows about, or not at all
+    fn resolve(&mut self, h: &str) -> Result<Vec<Vec<u8>>, i32> {
+        if h == "localhost" { return Ok(vec![vec![127, 0, 0, 1]]); }
+        let i = self.names.iter().position(|n| n == h).unwrap_or_else(|| { self.names.push(h.into()); self.names.len() - 1 }) + 1;
+        Ok(vec![vec![198, 18, (i >> 8) as u8, i as u8]])
+    }
+    fn net_socket(&mut self, _family: i32, ty: i32) -> Result<i32, i32> {
+        self.next += 1;
+        self.socks.insert(self.next, Sock { udp: ty & 15 == 2, to: None, started: false });
+        Ok(self.next)
+    }
+    fn net_connect(&mut self, h: i32, ip: &[u8], port: u16) -> Result<(), i32> {
+        if ip.is_empty() { return Ok(()); } // disconnecting a datagram socket
+        let Some(s) = self.socks.get_mut(&h) else { return Err(9) };
+        if s.udp { return Err(101); } // datagrams do not go through the relay
+        if s.started {
+            let e = unsafe { js_net_error(h) };
+            if e != 0 { return Err(e); }
+            return if unsafe { js_net_poll(h) } & 4 != 0 { Ok(()) } else { Err(115) };
+        }
+        let host = if ip.len() == 4 && ip[..2] == [198, 18] {
+            match self.names.get(((ip[2] as usize) << 8 | ip[3] as usize).wrapping_sub(1)) { Some(n) => n.clone(), None => return Err(101) }
+        } else if ip.len() == 4 {
+            if ip[0] == 127 || ip == [0, 0, 0, 0] { return Err(111); }
+            format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])
+        } else { return Err(101) };
+        s.to = Some((ip.to_vec(), port));
+        s.started = true;
+        let r = unsafe { js_net_connect(h, host.as_ptr(), host.len(), port as i32) };
+        if r < 0 { return Err(-r); }
+        Err(115)
+    }
+    fn net_send(&mut self, h: i32, b: &[u8], _to: Option<(&[u8], u16)>) -> Result<usize, i32> {
+        if self.socks.get(&h).is_none_or(|s| s.udp || !s.started) { return Err(107); }
+        match unsafe { js_net_send(h, b.as_ptr(), b.len()) } {
+            n if n >= 0 => { self.count[2] += n as u64; self.count[3] += (n as u64).div_ceil(1400); Ok(n as usize) }
+            e => Err(-e),
+        }
+    }
+    fn net_recv(&mut self, h: i32, b: &mut [u8], peek: bool) -> Result<(usize, Option<(Vec<u8>, u16)>), i32> {
+        if self.socks.get(&h).is_none_or(|s| s.udp || !s.started) { return Err(107); }
+        match unsafe { js_net_recv(h, b.as_mut_ptr(), b.len(), peek as i32) } {
+            n if n >= 0 => { self.count[0] += n as u64; self.count[1] += (n as u64).div_ceil(1400); Ok((n as usize, None)) }
+            e => Err(-e),
+        }
+    }
+    fn net_avail(&mut self, h: i32) -> usize { unsafe { js_net_avail(h).max(0) as usize } }
+    fn net_udp(&mut self, h: i32) -> bool { self.socks.get(&h).is_some_and(|s| s.udp) }
+    fn net_name(&mut self, h: i32, peer: bool) -> Option<(Vec<u8>, u16)> {
+        if peer { self.socks.get(&h).and_then(|s| s.to.clone()) } else { Some((vec![10, 0, 2, 16], 0)) }
+    }
+    fn net_shut(&mut self, h: i32, how: i32) { unsafe { js_net_shut(h, how) } }
+    fn net_poll(&mut self, h: i32) -> u16 {
+        match self.socks.get(&h) { None => 0x20, Some(s) if s.udp || !s.started => 0x14, Some(_) => unsafe { js_net_poll(h) as u16 } }
+    }
+    fn net_error(&mut self, h: i32) -> i32 { unsafe { js_net_error(h) } }
+    fn net_close(&mut self, h: i32) { self.socks.remove(&h); unsafe { js_net_close(h) } }
+    fn net_count(&mut self) -> [u64; 4] { self.count }
+    // web pages: the relay's Chrome is the engine, as the computer's is natively
+    fn web(&mut self, cmd: &str) -> bool { unsafe { js_web(cmd.as_ptr(), cmd.len()) != 0 } }
+    fn web_said(&mut self) -> Option<(u32, String)> {
+        let page = unsafe { js_web_said_page() };
+        if page < 0 { return None; }
+        let mut b = vec![0u8; 1 << 20];
+        let n = unsafe { js_web_said(b.as_mut_ptr(), b.len()) };
+        if n <= 0 { return None; }
+        b.truncate(n as usize);
+        Some((page as u32, String::from_utf8_lossy(&b).into_owned()))
+    }
 }
 static mut LEVEL: i32 = 4;
 static mut SOUND: bool = false;
@@ -76,14 +174,14 @@ pub unsafe extern "C" fn boot(w: i32, h: i32, dpi: i32, level: i32, open: *mut u
         if let Some(d) = f.map_system(&format!("/system/framework/{n}")) { jars.push((if n == "tinydroid.dex" { "/system/framework/tinydroid.jar" } else { "/system/framework/framework.jar" }.to_string(), d)); }
     }
     let mut apps = apps.lines();
-    let mut c = Config { w, h, dpi, cache: "/data/cache".into(), ..Default::default() };
+    let mut c = Config { w, h, dpi, cache: "/data/cache".into(), net: true, ..Default::default() };
     let here: Vec<&str> = apps.next().unwrap_or("").split(' ').collect();
     if let [shown, counts, zone, hours] = here[..] {
         let set = f.map_system("/data/system/prefs").map_or(String::new(), |d| String::from_utf8_lossy(d).into_owned());
         c.here(tinydroid_core::machine::languages(&shown.split(',').map(|s| s.to_string()).collect::<Vec<_>>(), counts), zone.into(), match hours { "24" => Some(true), "12" => Some(false), _ => None }, &set);
     }
     for l in apps { if let Some((p, i)) = l.rsplit_once(' ') { f.bind(p, i.parse().unwrap_or(0)); } }
-    let mut x = match Machine::new(Box::new(H), Box::new(f), &jars, &c) { Ok(x) => x, Err(e) => { log(7, &e); return 2; } };
+    let mut x = match Machine::new(Box::new(H::default()), Box::new(f), &jars, &c) { Ok(x) => x, Err(e) => { log(7, &e); return 2; } };
     if let Err(e) = x.open(&open) { log(7, &e); return 3; }
     M = Some(x);
     0
